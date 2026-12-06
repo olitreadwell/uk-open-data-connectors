@@ -15,7 +15,7 @@ npm workspaces, one package per concern.
 ## Current state
 
 - `main` is the integration branch. Pull requests target `main`.
-- Thirty-six UK adapters, all keyless. Eleven shipped earlier (Environment
+- Thirty-seven UK adapters, all keyless. Eleven shipped earlier (Environment
   Agency flood-monitoring, ONS dataset catalogue, FSA food hygiene, TfL cycle
   hire, Planning Data, Natural England ancient woodland, Bank of England Bank
   Rate, police.uk crime, carbon intensity, Parliament seats). Eleven more
