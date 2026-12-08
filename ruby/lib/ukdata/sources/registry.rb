@@ -19,6 +19,17 @@ module Ukdata
                 ->(fetch_impl: nil) { fetch_ons_datasets(fetch_impl: fetch_impl) },
                 ->(payload) { parse_ons_datasets(payload) },
                 -> { parse_ons_datasets(read_fixture_json('ons-datasets.json')) }),
+    Adapter.new('ons-beta-observations',
+                'Office for National Statistics beta API observations', 'none',
+                'Observations from the latest version of one ONS beta API dataset, ' \
+                'filtered by dimension.',
+                ->(fetch_impl: nil) { fetch_ons_beta_observations(fetch_impl: fetch_impl) },
+                ->(payload) { parse_ons_beta_observations(payload) },
+                lambda {
+                  parse_ons_beta_observations(
+                    read_fixture_json('ons-beta-observations-2026-11-19.json')
+                  )
+                }),
     Adapter.new('food-hygiene-authorities', 'Food Standards Agency food hygiene registers', 'none',
                 'Every local authority food hygiene register, with its establishment count.',
                 ->(fetch_impl: nil) { fetch_food_hygiene_authorities(fetch_impl: fetch_impl) },
@@ -257,6 +268,26 @@ module Ukdata
                 lambda {
                   parse_land_registry_price_paid(
                     read_fixture_json('hm-land-registry-price-paid-2026-11-17.json')
+                  )
+                }),
+    Adapter.new('orr-data-portal', 'Office of Rail and Road data portal', 'none',
+                'Rail performance and usage tables from the Office of Rail and Road data ' \
+                'portal, with each table id and description.',
+                ->(fetch_impl: nil) { fetch_orr_data_portal_catalogue(fetch_impl: fetch_impl) },
+                ->(payload) { parse_orr_data_portal_catalogue(payload) },
+                lambda {
+                  parse_orr_data_portal_catalogue(
+                    read_fixture_json('orr-data-portal-2026-11-17.json')
+                  )
+                }),
+    Adapter.new('natural-england-datasets', 'Natural England open data catalogue', 'none',
+                'Every dataset on the Natural England Open Data Geoportal, with its licence, ' \
+                'formats, and last update.',
+                ->(fetch_impl: nil) { fetch_natural_england_datasets(fetch_impl: fetch_impl) },
+                ->(payload) { parse_natural_england_datasets(payload) },
+                lambda {
+                  parse_natural_england_datasets(
+                    read_fixture_json('natural-england-datasets-2026-11-20.json')
                   )
                 })
   ].freeze

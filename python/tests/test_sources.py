@@ -17,6 +17,7 @@ EXPECTED_IDS = [
     "flood-stations",
     "flood-readings",
     "ons-datasets",
+    "ons-beta-observations",
     "food-hygiene-authorities",
     "tfl-bike-points",
     "planning-datasets",
@@ -48,6 +49,8 @@ EXPECTED_IDS = [
     "neso-catalogue",
     "bgs-opengeoscience-wms",
     "hm-land-registry-price-paid",
+    "orr-data-portal",
+    "natural-england-datasets",
 ]
 
 FIXTURES = Path(__file__).resolve().parents[1] / "src" / "ukdata" / "fixtures"
@@ -75,6 +78,12 @@ class FixtureFetcher:
             )
             return json.dumps(_json(name))
         if host == "api.beta.ons.gov.uk":
+            if parsed.path.endswith("/observations"):
+                return json.dumps(_json("ons-beta-observations-2026-11-19.json"))
+            dataset_id = parsed.path.rstrip("/").rsplit("/", 1)[-1]
+            for item in _json("ons-datasets.json")["items"]:
+                if item["id"] == dataset_id:
+                    return json.dumps(item)
             return json.dumps(_json("ons-datasets.json"))
         if host == "api.ratings.food.gov.uk":
             return json.dumps(_json("food-hygiene-authorities.json"))
@@ -138,6 +147,10 @@ class FixtureFetcher:
             return (FIXTURES / "bgs-wms-2026-11-08.xml").read_text(encoding="utf-8")
         if host == "landregistry.data.gov.uk":
             return json.dumps(_json("hm-land-registry-price-paid-2026-11-17.json"))
+        if host == "api.dataportal.orr.gov.uk":
+            return json.dumps(_json("orr-data-portal-2026-11-17.json"))
+        if host == "naturalengland-defra.opendata.arcgis.com":
+            return json.dumps(_json("natural-england-datasets-2026-11-20.json"))
         raise AssertionError(f"unexpected URL {url}")
 
     @staticmethod
@@ -290,6 +303,21 @@ def test_port_field_names_match_typescript() -> None:
         "isNationalStatistic",
         "keywords",
         "topicPath",
+    }
+    ons_beta = get_uk_data_source("ons-beta-observations").load_fixture()
+    assert set(ons_beta) == {
+        "datasetId",
+        "edition",
+        "version",
+        "unitOfMeasure",
+        "totalObservations",
+        "observations",
+    }
+    assert set(ons_beta["observations"][0]) == {
+        "dimensions",
+        "metadata",
+        "observation",
+        "numericValue",
     }
     assert set(first["food-hygiene-authorities"]) == {
         "localAuthorityId",
@@ -612,6 +640,33 @@ def test_port_field_names_match_typescript() -> None:
         "transactionCategory",
         "address",
     }
+    natural = get_uk_data_source("natural-england-datasets").load_fixture()
+    assert set(natural[0]) == {
+        "id",
+        "itemId",
+        "title",
+        "description",
+        "landingPage",
+        "keywords",
+        "issued",
+        "modified",
+        "publisher",
+        "licence",
+        "licenceText",
+        "formats",
+        "distributions",
+    }
+    assert set(natural[0]["distributions"][0]) == {"title", "format", "url"}
+    orr = get_uk_data_source("orr-data-portal").load_fixture()
+    assert set(orr) == {"themeCount", "tableCount", "themes", "tables"}
+    assert set(orr["tables"][0]) == {
+        "theme",
+        "table",
+        "apiTableName",
+        "description",
+        "rowCount",
+        "lastUpdated",
+    }
 
 
 def test_fixture_values_match_typescript_snapshots() -> None:
@@ -655,6 +710,147 @@ def test_fixture_values_match_typescript_snapshots() -> None:
     assert (
         len(get_uk_data_source("hm-land-registry-price-paid").load_fixture()["transactions"]) == 3
     )
+    ons_beta = get_uk_data_source("ons-beta-observations").load_fixture()
+    assert ons_beta["datasetId"] == "wellbeing-quarterly"
+    assert ons_beta["edition"] == "time-series"
+    assert ons_beta["version"] == 9
+    assert ons_beta["totalObservations"] == 49
+    assert ons_beta["unitOfMeasure"] == "Percentage"
+    assert ons_beta["observations"][0]["observation"] == "52.60"
+    assert ons_beta["observations"][0]["numericValue"] == 52.6
+    assert ons_beta["observations"][0]["dimensions"]["Time"] == {
+        "id": "2017-q3",
+        "label": "2017 Q3",
+    }
+    orr = get_uk_data_source("orr-data-portal").load_fixture()
+    assert orr["themeCount"] == 2
+    assert orr["themes"] == ["performance", "usage"]
+    assert orr["tables"][0]["table"] == "3114a"
+    assert orr["tables"][0]["rowCount"] is None
+    assert orr["tables"][-1]["table"] == "1362"
+    natural = get_uk_data_source("natural-england-datasets").load_fixture()
+    assert len(natural) == 3
+    assert natural[0]["title"] == "Great Crested Newt eDNA (Cheshire)"
+    assert [dataset["licence"] for dataset in natural] == [
+        "ogl",
+        "natural-england-terms",
+        "non-commercial-government-licence",
+    ]
+    assert "Web Page" not in natural[0]["formats"]
+
+
+def test_ons_beta_observations_builds_url_and_keeps_blank_values() -> None:
+    from ukdata.sources import build_ons_beta_observations_url, parse_ons_beta_observations
+
+    url = build_ons_beta_observations_url(version=9)
+    assert "/v1/datasets/wellbeing-quarterly/editions/time-series/versions/9/observations" in url
+    assert "time=%2A" in url
+    assert "geography=K02000001" in url
+
+    page = parse_ons_beta_observations(
+        {
+            "links": {
+                "version": {
+                    "href": "https://api.beta.ons.gov.uk/v1/datasets/weekly-deaths-region/editions/time-series/versions/121"
+                }
+            },
+            "observations": [{"observation": ""}],
+            "total_observations": 1,
+        }
+    )
+    assert page["datasetId"] == "weekly-deaths-region"
+    assert page["version"] == 121
+    assert page["unitOfMeasure"] is None
+    assert page["observations"][0] == {
+        "dimensions": {},
+        "metadata": {},
+        "observation": "",
+        "numericValue": None,
+    }
+
+    with pytest.raises(UkSourceParseError):
+        parse_ons_beta_observations({"observations": [], "total_observations": 0})
+
+
+def test_natural_england_parses_licences_and_summary() -> None:
+    from ukdata.sources import (
+        classify_natural_england_licence,
+        parse_natural_england_datasets,
+        summarize_natural_england_datasets,
+    )
+
+    datasets = parse_natural_england_datasets(
+        {
+            "dataset": [
+                {
+                    "identifier": "https://www.arcgis.com/home/item.html?id=abc123&sublayer=0",
+                    "landingPage": "https://example.test/datasets/Defra::one",
+                    "title": "One",
+                    "description": "<p>First &amp; second.</p>",
+                    "keyword": ["Natural England", ""],
+                    "modified": "2026-01-01T00:00:00.000Z",
+                    "license": "Open Government Licence",
+                    "distribution": [
+                        {"format": "Web Page", "accessURL": "https://example.test/one"},
+                        {"format": "CSV", "accessURL": "https://example.test/one.csv"},
+                        {"format": "CSV", "accessURL": "https://example.test/two.csv"},
+                    ],
+                },
+                {
+                    "landingPage": "https://example.test/pages/contact",
+                    "title": "Contact",
+                },
+            ]
+        }
+    )
+
+    assert len(datasets) == 1
+    assert datasets[0]["itemId"] == "abc123"
+    assert datasets[0]["description"] == "First & second."
+    assert datasets[0]["formats"] == ["CSV"]
+    assert datasets[0]["distributions"][1]["url"] == "https://example.test/one.csv"
+    summary = summarize_natural_england_datasets(datasets)
+    assert summary["datasetCount"] == 1
+    assert summary["licenceCounts"]["ogl"] == 1
+    assert summary["formatCounts"] == [{"format": "CSV", "datasetCount": 1}]
+    assert (
+        classify_natural_england_licence("Creative Commons Attribution 4.0")
+        == "creative-commons-attribution"
+    )
+    assert classify_natural_england_licence("Ask the publisher") == "other"
+
+
+def test_orr_parses_metadata_rows_and_rejects_bad_shapes() -> None:
+    from ukdata.sources import build_orr_metadata_url, parse_orr_data_portal_catalogue
+
+    assert build_orr_metadata_url() == "https://api.dataportal.orr.gov.uk/api/metadata"
+    catalogue = parse_orr_data_portal_catalogue(
+        {
+            "statusCode": 200,
+            "columnNames": [
+                "theme",
+                "table",
+                "api_table_name",
+                "description",
+                "row_count",
+                "last_updated",
+            ],
+            "dataRows": [
+                ["usage", "1214", "usage__1214", "Travel revenue.", "33", "2026-11-17T00:00:00Z"]
+            ],
+        }
+    )
+    assert catalogue["themeCount"] == 1
+    assert catalogue["tableCount"] == 1
+    assert catalogue["tables"][0]["rowCount"] == 33
+    with pytest.raises(UkSourceParseError):
+        parse_orr_data_portal_catalogue(
+            {
+                "statusCode": 200,
+                "columnNames": ["theme", "table", "description"],
+                "dataRows": [["usage", "1214", "Travel revenue."]],
+            }
+        )
 
 
 def test_every_adapter_fetches_and_parses_offline() -> None:
