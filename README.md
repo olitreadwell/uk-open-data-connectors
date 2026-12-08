@@ -295,10 +295,10 @@ Unit tests use committed fixture snapshots pulled from the live APIs, so they ru
 
 ## Other languages
 
-The repo has Python and Ruby ports under `python/` and `ruby/`. Both carry
-their own copies of the keyless adapters, use their own `ukdata` package names,
-and ship committed fixtures for offline tests. The old NZ copies were removed
-on 2026-11-05; these ports only fetch UK data.
+The repo has Python and Ruby ports under `python/` and `ruby/`. Both carry all
+37 keyless adapters, use their own `ukdata` package names, and ship committed
+fixtures for offline tests. The old NZ copies were removed on 2026-11-05; these
+ports only fetch UK data.
 
 ```sh
 cd python && .venv/bin/pytest

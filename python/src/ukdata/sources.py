@@ -1,4 +1,4 @@
-"""Uniform adapters for the 34 keyless UK data sources in the TypeScript registry."""
+"""Uniform adapters for the 37 keyless UK data sources in the TypeScript registry."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
-from urllib.parse import parse_qs, quote, urlencode, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 from zoneinfo import ZoneInfo
 
 from .errors import UkSourceError, UkSourceParseError
@@ -282,6 +282,174 @@ def fetch_ons_datasets(
     """Lists datasets from the ONS beta API catalogue."""
     url = f"https://api.beta.ons.gov.uk/v1/datasets?limit={limit}"
     return parse_ons_datasets(_fetch_json("ons-datasets", url, fetch_impl=fetch_impl))
+
+
+# --- ONS beta API observations --------------------------------------------
+
+ONS_BETA_OBSERVATIONS_SOURCE_ID = "ons-beta-observations"
+ONS_BETA_API_BASE_URL = "https://api.beta.ons.gov.uk/v1"
+DEFAULT_ONS_BETA_DATASET_ID = "wellbeing-quarterly"
+DEFAULT_ONS_BETA_EDITION = "time-series"
+DEFAULT_ONS_BETA_DIMENSIONS: dict[str, str] = {
+    "time": "*",
+    "geography": "K02000001",
+    "estimate": "good",
+    "measureofwellbeing": "life-satisfaction",
+    "seasonaladjustment": "non-seasonal-adjustment",
+}
+ONS_BETA_VERSION_HREF = re.compile(r"/datasets/([^/]+)/editions/([^/]+)/versions/(\d+)")
+
+
+def _ons_beta_version_reference(href: str) -> dict[str, Any]:
+    match = ONS_BETA_VERSION_HREF.search(href)
+    if match is None:
+        raise UkSourceParseError(
+            ONS_BETA_OBSERVATIONS_SOURCE_ID,
+            f"could not read dataset, edition, and version from {href}",
+        )
+    return {
+        "datasetId": unquote(match.group(1)),
+        "edition": unquote(match.group(2)),
+        "version": int(match.group(3), 10),
+    }
+
+
+def _ons_beta_numeric_value(value: str) -> float | int | None:
+    text = value.strip()
+    if text == "":
+        return None
+    try:
+        numeric = float(text)
+    except ValueError:
+        return None
+    if not math.isfinite(numeric):
+        return None
+    return int(numeric) if numeric.is_integer() else numeric
+
+
+def _require_ons_beta_path(name: str, value: str) -> str:
+    trimmed = value.strip()
+    if trimmed == "":
+        raise ValueError(f"{name} must not be empty")
+    return trimmed
+
+
+def build_ons_beta_observations_url(
+    version: int,
+    dataset_id: str = DEFAULT_ONS_BETA_DATASET_ID,
+    edition: str = DEFAULT_ONS_BETA_EDITION,
+    dimensions: dict[str, str] | None = None,
+) -> str:
+    """Builds one ONS beta API observations URL."""
+    dataset = _require_ons_beta_path("datasetId", dataset_id)
+    edition_name = _require_ons_beta_path("edition", edition)
+    if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+        raise ValueError(f"version must be a positive whole number, got {version}")
+    wanted = DEFAULT_ONS_BETA_DIMENSIONS if dimensions is None else dimensions
+    path = (
+        f"{ONS_BETA_API_BASE_URL}/datasets/{quote(dataset, safe='')}"
+        f"/editions/{quote(edition_name, safe='')}/versions/{version}/observations"
+    )
+    params = {
+        _require_ons_beta_path("dimension name", name): _require_ons_beta_path(
+            "dimension value", value
+        )
+        for name, value in wanted.items()
+    }
+    return f"{path}?{urlencode(params, quote_via=quote)}"
+
+
+def parse_ons_beta_observations(payload: Any) -> dict[str, Any]:
+    """Parses one ONS beta API observations response."""
+    source = ONS_BETA_OBSERVATIONS_SOURCE_ID
+    data = _need_dict(source, payload)
+    links = _need_dict(source, data.get("links"))
+    version_link = _need_dict(source, links.get("version"))
+    reference = _ons_beta_version_reference(
+        _need_str(source, version_link.get("href"), "version.href")
+    )
+    total = _need_int(source, data.get("total_observations"), "total_observations")
+    if total < 0:
+        raise UkSourceParseError(source, "total_observations must be zero or more")
+    unit_value = data.get("unit_of_measure")
+    unit = None if unit_value is None else _need_str(source, unit_value, "unit_of_measure")
+    observations: list[dict[str, Any]] = []
+    for raw in _need_list(source, data.get("observations"), "observations"):
+        row = _need_dict(source, raw)
+        dimensions_value = row.get("dimensions", {})
+        dimensions = (
+            {} if dimensions_value is None else _need_dict(source, dimensions_value)
+        )
+        parsed_dimensions: dict[str, dict[str, str]] = {}
+        for name, raw_dimension in dimensions.items():
+            dimension = _need_dict(source, raw_dimension)
+            dimension_id = _need_str(source, dimension.get("id"), "dimension.id")
+            label_value = dimension.get("label")
+            parsed_dimensions[name] = {
+                "id": dimension_id,
+                "label": (
+                    dimension_id
+                    if label_value is None
+                    else _need_str(source, label_value, "dimension.label")
+                ),
+            }
+        metadata_value = row.get("metadata", {})
+        metadata = {} if metadata_value is None else _need_dict(source, metadata_value)
+        if any(not isinstance(value, str) for value in metadata.values()):
+            raise UkSourceParseError(source, 'expected "metadata" values to be text')
+        observation = _need_str(source, row.get("observation"), "observation")
+        observations.append(
+            {
+                "dimensions": parsed_dimensions,
+                "metadata": metadata,
+                "observation": observation,
+                "numericValue": _ons_beta_numeric_value(observation),
+            }
+        )
+    return {
+        **reference,
+        "unitOfMeasure": unit,
+        "totalObservations": total,
+        "observations": observations,
+    }
+
+
+def _fetch_ons_beta_version_reference(
+    dataset_id: str, fetch_impl: FetchText | None
+) -> dict[str, Any]:
+    url = f"{ONS_BETA_API_BASE_URL}/datasets/{quote(dataset_id, safe='')}"
+    payload = _fetch_json(ONS_BETA_OBSERVATIONS_SOURCE_ID, url, fetch_impl=fetch_impl)
+    data = _need_dict(ONS_BETA_OBSERVATIONS_SOURCE_ID, payload)
+    links = _need_dict(ONS_BETA_OBSERVATIONS_SOURCE_ID, data.get("links"))
+    latest = _need_dict(ONS_BETA_OBSERVATIONS_SOURCE_ID, links.get("latest_version"))
+    return _ons_beta_version_reference(
+        _need_str(ONS_BETA_OBSERVATIONS_SOURCE_ID, latest.get("href"), "latest_version.href")
+    )
+
+
+def fetch_ons_beta_observations(
+    dataset_id: str = DEFAULT_ONS_BETA_DATASET_ID,
+    edition: str | None = None,
+    version: int | None = None,
+    dimensions: dict[str, str] | None = None,
+    fetch_impl: FetchText | None = None,
+) -> dict[str, Any]:
+    """Fetches observations from the latest version of an ONS beta dataset."""
+    edition_name = DEFAULT_ONS_BETA_EDITION if edition is None else edition
+    version_number = version
+    if version_number is None:
+        latest = _fetch_ons_beta_version_reference(dataset_id, fetch_impl)
+        edition_name = latest["edition"]
+        version_number = latest["version"]
+    url = build_ons_beta_observations_url(
+        version_number,
+        dataset_id=dataset_id,
+        edition=edition_name,
+        dimensions=dimensions,
+    )
+    return parse_ons_beta_observations(
+        _fetch_json(ONS_BETA_OBSERVATIONS_SOURCE_ID, url, fetch_impl=fetch_impl)
+    )
 
 
 # --- Food hygiene ----------------------------------------------------------
@@ -2853,6 +3021,363 @@ def fetch_land_registry_price_paid_transactions(
     )
 
 
+# --- Natural England open data catalogue ----------------------------------
+
+NATURAL_ENGLAND_DATASETS_SOURCE_ID = "natural-england-datasets"
+NATURAL_ENGLAND_DATASETS_URL = (
+    "https://naturalengland-defra.opendata.arcgis.com/api/feed/dcat-us/1.1.json"
+)
+DEFAULT_NEWEST_DATASET_LIMIT = 10
+NATURAL_ENGLAND_LICENCES = (
+    "ogl",
+    "non-commercial-government-licence",
+    "natural-england-terms",
+    "creative-commons-attribution",
+    "unstated",
+    "other",
+)
+
+
+def _natural_plain_text(value: str | None) -> str:
+    if value is None:
+        return ""
+    without_scripts = re.sub(
+        r"<(script|style)\b[^>]*>[\s\S]*?</\1>", " ", value, flags=re.IGNORECASE
+    )
+    return _strip_markup(without_scripts)
+
+
+def classify_natural_england_licence(value: str | None) -> str:
+    """Names the licence family a Natural England portal licence text uses."""
+    text = _natural_plain_text(value)
+    lowered = text.lower()
+    if text == "" or lowered == "null":
+        return "unstated"
+    if "open government licence" in lowered:
+        return "ogl"
+    if "non-commercial government licence" in lowered:
+        return "non-commercial-government-licence"
+    if "natural england" in lowered and re.search(
+        r"terms of use|maps and data|information and data", lowered
+    ):
+        return "natural-england-terms"
+    if "creative commons" in lowered or "creativecommons.org/licenses/by/" in lowered:
+        return "creative-commons-attribution"
+    return "other"
+
+
+def _natural_item_id(identifier: str | None) -> str | None:
+    if identifier is None:
+        return None
+    match = re.search(r"[?&]id=([^&]+)", identifier)
+    return None if match is None else unquote(match.group(1))
+
+
+def parse_natural_england_datasets(payload: Any) -> list[dict[str, Any]]:
+    """Parses a Natural England DCAT feed into dataset records."""
+    source = NATURAL_ENGLAND_DATASETS_SOURCE_ID
+    data = _need_dict(source, payload)
+    records: list[dict[str, Any]] = []
+    for raw in _need_list(source, data.get("dataset"), "dataset"):
+        row = _need_dict(source, raw)
+        landing_page = _need_str(source, row.get("landingPage"), "landingPage")
+        if "/datasets/" not in landing_page:
+            continue
+        identifier_value = row.get("identifier")
+        identifier = (
+            None
+            if identifier_value is None
+            else _need_str(source, identifier_value, "identifier")
+        )
+        description_value = row.get("description")
+        description = (
+            ""
+            if description_value is None
+            else _natural_plain_text(_need_str(source, description_value, "description"))
+        )
+        keywords_value = row.get("keyword")
+        keywords: list[str] = []
+        if keywords_value is not None:
+            for keyword in _need_list(source, keywords_value, "keyword"):
+                if keyword is None:
+                    continue
+                if not isinstance(keyword, str):
+                    raise UkSourceParseError(source, 'expected "keyword" to be text')
+                if keyword.strip() != "":
+                    keywords.append(keyword)
+        issued_value = row.get("issued")
+        modified_value = row.get("modified")
+        issued = (
+            None if issued_value is None else _need_str(source, issued_value, "issued")
+        )
+        modified = (
+            None if modified_value is None else _need_str(source, modified_value, "modified")
+        )
+        publisher_value = row.get("publisher")
+        publisher = {} if publisher_value is None else _need_dict(source, publisher_value)
+        publisher_name_value = publisher.get("name")
+        publisher_name = (
+            ""
+            if publisher_name_value is None
+            else _need_str(source, publisher_name_value, "publisher.name")
+        )
+        licence_value = row.get("license")
+        licence_text = _natural_plain_text(
+            None if licence_value is None else _need_str(source, licence_value, "license")
+        )
+        distributions: list[dict[str, str]] = []
+        distributions_value = row.get("distribution")
+        for raw_distribution in (
+            []
+            if distributions_value is None
+            else _need_list(source, distributions_value, "distribution")
+        ):
+            distribution = _need_dict(source, raw_distribution)
+            distributions.append(
+                {
+                    "title": _natural_optional_field(source, distribution.get("title"), "title"),
+                    "format": _natural_optional_field(
+                        source, distribution.get("format"), "format"
+                    ),
+                    "url": _natural_optional_field(
+                        source, distribution.get("accessURL"), "accessURL"
+                    ),
+                }
+            )
+        formats: list[str] = []
+        for distribution in distributions:
+            format_name = distribution["format"]
+            if format_name not in ("", "Web Page") and format_name not in formats:
+                formats.append(format_name)
+        records.append(
+            {
+                "id": landing_page if identifier is None else identifier,
+                "itemId": _natural_item_id(identifier),
+                "title": _need_str(source, row.get("title"), "title"),
+                "description": description,
+                "landingPage": landing_page,
+                "keywords": keywords,
+                "issued": issued,
+                "modified": modified,
+                "publisher": publisher_name,
+                "licence": classify_natural_england_licence(licence_value),
+                "licenceText": (
+                    None if licence_text == "" or licence_text.lower() == "null" else licence_text
+                ),
+                "formats": formats,
+                "distributions": distributions,
+            }
+        )
+    return records
+
+
+def _natural_optional_field(source: str, value: Any, label: str) -> str:
+    return "" if value is None else _need_str(source, value, label)
+
+
+def summarize_natural_england_datasets(
+    datasets: list[dict[str, Any]], newest_dataset_limit: int = DEFAULT_NEWEST_DATASET_LIMIT
+) -> dict[str, Any]:
+    """Totals Natural England datasets by licence and format, newest first."""
+    if (
+        isinstance(newest_dataset_limit, bool)
+        or not isinstance(newest_dataset_limit, int)
+        or newest_dataset_limit < 1
+    ):
+        raise ValueError(
+            "newestDatasetLimit must be a positive whole number, "
+            f"got {newest_dataset_limit}"
+        )
+    licence_counts = {licence: 0 for licence in NATURAL_ENGLAND_LICENCES}
+    format_counts: dict[str, int] = {}
+    for dataset in datasets:
+        licence_counts[dataset["licence"]] += 1
+        for format_name in dataset["formats"]:
+            format_counts[format_name] = format_counts.get(format_name, 0) + 1
+    ranked_formats = [
+        {"format": format_name, "datasetCount": count}
+        for format_name, count in sorted(
+            format_counts.items(), key=lambda entry: (-entry[1], entry[0])
+        )
+    ]
+    newest = sorted(datasets, key=lambda dataset: dataset["title"])
+    newest = sorted(
+        newest,
+        key=lambda dataset: dataset["modified"] or "",
+        reverse=True,
+    )
+    return {
+        "datasetCount": len(datasets),
+        "licenceCounts": licence_counts,
+        "formatCounts": ranked_formats,
+        "newestDatasets": newest[:newest_dataset_limit],
+    }
+
+
+def fetch_natural_england_datasets(
+    fetch_impl: FetchText | None = None,
+) -> list[dict[str, Any]]:
+    """Lists every dataset on the Natural England geoportal."""
+    return parse_natural_england_datasets(
+        _fetch_json(
+            NATURAL_ENGLAND_DATASETS_SOURCE_ID,
+            NATURAL_ENGLAND_DATASETS_URL,
+            headers={"accept": "application/json"},
+            fetch_impl=fetch_impl,
+        )
+    )
+
+
+# --- Office of Rail and Road data portal ----------------------------------
+
+ORR_DATA_PORTAL_SOURCE_ID = "orr-data-portal"
+ORR_DATA_API_BASE_URL = "https://api.dataportal.orr.gov.uk"
+ORR_METADATA_PATH = "/api/metadata"
+ORR_REQUIRED_METADATA_COLUMNS = (
+    "theme",
+    "table",
+    "api_table_name",
+    "description",
+    "row_count",
+    "last_updated",
+)
+
+
+def build_orr_metadata_url() -> str:
+    """Builds the ORR metadata URL that lists every theme and table."""
+    return f"{ORR_DATA_API_BASE_URL}{ORR_METADATA_PATH}"
+
+
+def _orr_column_indexes(columns: list[str]) -> dict[str, int]:
+    indexes: dict[str, int] = {}
+    for index, column in enumerate(columns):
+        if column in indexes:
+            raise UkSourceParseError(
+                ORR_DATA_PORTAL_SOURCE_ID,
+                f"the metadata lists the column {column!r} more than once",
+            )
+        indexes[column] = index
+    return indexes
+
+
+def _orr_required_text(value: Any, column: str) -> str:
+    text = "" if value is None else str(value).strip()
+    if text == "":
+        raise UkSourceParseError(
+            ORR_DATA_PORTAL_SOURCE_ID,
+            f"the metadata row has no {column!r} value",
+        )
+    return text
+
+
+def _orr_optional_text(value: Any) -> str | None:
+    text = "" if value is None else str(value).strip()
+    return None if text == "" else text
+
+
+def _orr_optional_count(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise UkSourceParseError(
+            ORR_DATA_PORTAL_SOURCE_ID,
+            f"the metadata wrote {value!r} for row_count",
+        )
+    if isinstance(value, (int, float)):
+        if float(value).is_integer() and value >= 0:
+            return int(value)
+        raise UkSourceParseError(
+            ORR_DATA_PORTAL_SOURCE_ID,
+            f"the metadata wrote {value!r} for row_count",
+        )
+    text = value.strip()
+    if text == "":
+        return None
+    if re.fullmatch(r"[0-9]+", text) is None:
+        raise UkSourceParseError(
+            ORR_DATA_PORTAL_SOURCE_ID,
+            f"the metadata wrote {value!r} for row_count",
+        )
+    return int(text, 10)
+
+
+def parse_orr_data_portal_catalogue(payload: Any) -> dict[str, Any]:
+    """Parses the ORR metadata response into a rail statistics catalogue."""
+    source = ORR_DATA_PORTAL_SOURCE_ID
+    data = _need_dict(source, payload)
+    status = _need_int(source, data.get("statusCode"), "statusCode")
+    if status != 200:
+        raise UkSourceParseError(
+            source, f"the metadata response reported status {status}"
+        )
+    columns = [
+        _need_str(source, column, "columnNames")
+        for column in _need_list(source, data.get("columnNames"), "columnNames")
+    ]
+    if not columns:
+        raise UkSourceParseError(source, "the metadata has no columns")
+    indexes = _orr_column_indexes(columns)
+    for required in ORR_REQUIRED_METADATA_COLUMNS:
+        if required not in indexes:
+            raise UkSourceParseError(
+                source, f"the metadata is missing the {required!r} column"
+            )
+    themes: list[str] = []
+    seen_themes: set[str] = set()
+    tables: list[dict[str, Any]] = []
+    for raw_row in _need_list(source, data.get("dataRows"), "dataRows"):
+        row = _need_list(source, raw_row, "dataRows row")
+        if len(row) != len(columns):
+            raise UkSourceParseError(
+                source,
+                f"a metadata row has {len(row)} values for {len(columns)} columns",
+            )
+        for value in row:
+            if value is not None and not isinstance(value, str) and (
+                isinstance(value, bool) or not isinstance(value, (int, float))
+            ):
+                raise UkSourceParseError(source, "the metadata row has an unsupported value")
+        theme = _orr_required_text(row[indexes["theme"]], "theme")
+        table = _orr_required_text(row[indexes["table"]], "table")
+        api_table_name = _orr_required_text(
+            row[indexes["api_table_name"]], "api_table_name"
+        )
+        description = _orr_required_text(row[indexes["description"]], "description")
+        if theme not in seen_themes:
+            seen_themes.add(theme)
+            themes.append(theme)
+        tables.append(
+            {
+                "theme": theme,
+                "table": table,
+                "apiTableName": api_table_name,
+                "description": description,
+                "rowCount": _orr_optional_count(row[indexes["row_count"]]),
+                "lastUpdated": _orr_optional_text(row[indexes["last_updated"]]),
+            }
+        )
+    return {
+        "themeCount": len(themes),
+        "tableCount": len(tables),
+        "themes": themes,
+        "tables": tables,
+    }
+
+
+def fetch_orr_data_portal_catalogue(
+    fetch_impl: FetchText | None = None,
+) -> dict[str, Any]:
+    """Reads the ORR data portal catalogue."""
+    return parse_orr_data_portal_catalogue(
+        _fetch_json(
+            ORR_DATA_PORTAL_SOURCE_ID,
+            build_orr_metadata_url(),
+            headers={"accept": "application/json"},
+            fetch_impl=fetch_impl,
+        )
+    )
+
+
 # --- Registry -------------------------------------------------------------
 
 UK_DATA_SOURCES: list[UkDataAdapter] = [
@@ -2882,6 +3407,17 @@ UK_DATA_SOURCES: list[UkDataAdapter] = [
         lambda fetch_impl=None: fetch_ons_datasets(fetch_impl=fetch_impl),
         parse_ons_datasets,
         lambda: parse_ons_datasets(read_fixture_json("ons-datasets.json")),
+    ),
+    UkDataAdapter(
+        "ons-beta-observations",
+        "Office for National Statistics beta API observations",
+        "none",
+        "Observations from the latest version of one ONS beta API dataset, filtered by dimension.",
+        lambda fetch_impl=None: fetch_ons_beta_observations(fetch_impl=fetch_impl),
+        parse_ons_beta_observations,
+        lambda: parse_ons_beta_observations(
+            read_fixture_json("ons-beta-observations-2026-11-19.json")
+        ),
     ),
     UkDataAdapter(
         "food-hygiene-authorities",
@@ -3185,6 +3721,30 @@ UK_DATA_SOURCES: list[UkDataAdapter] = [
         parse_land_registry_price_paid,
         lambda: parse_land_registry_price_paid(
             read_fixture_json("hm-land-registry-price-paid-2026-11-17.json")
+        ),
+    ),
+    UkDataAdapter(
+        "orr-data-portal",
+        "Office of Rail and Road data portal",
+        "none",
+        "Rail performance and usage tables from the Office of Rail and Road data portal, with "
+        "each table id and description.",
+        lambda fetch_impl=None: fetch_orr_data_portal_catalogue(fetch_impl=fetch_impl),
+        parse_orr_data_portal_catalogue,
+        lambda: parse_orr_data_portal_catalogue(
+            read_fixture_json("orr-data-portal-2026-11-17.json")
+        ),
+    ),
+    UkDataAdapter(
+        "natural-england-datasets",
+        "Natural England open data catalogue",
+        "none",
+        "Every dataset on the Natural England Open Data Geoportal, with its licence, formats, "
+        "and last update.",
+        lambda fetch_impl=None: fetch_natural_england_datasets(fetch_impl=fetch_impl),
+        parse_natural_england_datasets,
+        lambda: parse_natural_england_datasets(
+            read_fixture_json("natural-england-datasets-2026-11-20.json")
         ),
     ),
 ]
