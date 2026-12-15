@@ -31,7 +31,7 @@
     "clean:all": "rm -rf dist tsconfig.tsbuildinfo tsconfig.build.tsbuildinfo coverage node_modules"
   },
   "devDependencies": {
-    "@types/node": "26.6.10",
+    "@types/node": "26.6.12",
     "eslint": "9.39.5",
     "typescript": "6.0.3",
     "vitest": "5.1.2",

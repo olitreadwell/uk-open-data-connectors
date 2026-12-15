@@ -42,7 +42,7 @@
     "start:api": "npm run start -w @uk-open-data-connectors/connectors-api"
   },
   "devDependencies": {
-    "prettier": "3.10.1",
+    "prettier": "3.10.2",
     "@vitest/coverage-v8": "5.1.2"
   },
   "dependencies": {},
